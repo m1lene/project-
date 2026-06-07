@@ -1,0 +1,562 @@
+
+-- ============================================================
+-- Projeto   : Semaforo FMS (Finite Machine State)
+-- Arquivo   : semaforo_fms.vhd
+-- Descricao : Maquina de estados do semaforo conforme diagrama
+--             de estados do PDF (Estados A, B, C, D, E,
+--             S_SempreVerde, S_AmareloPiscante)
+-- Entradas  : clock, reset, iniciar, strobe, M1, M2, P
+-- Saidas    : LEDs de via/pedestre, displays 7-seg, flags tempo
+-- ============================================================
+ 
+LIBRARY ieee;
+USE ieee.std_logic_1164.ALL;
+USE ieee.numeric_std.ALL;
+ 
+-- ============================================================
+-- ENTITY
+-- ============================================================
+ENTITY semaforo_fms IS
+    PORT (
+        -- Entradas de controle
+        clock   : IN  STD_LOGIC;  -- Clock principal (ex: 50 MHz)
+        reset   : IN  STD_LOGIC;  -- Reset sincrono, ativo em '1'
+        iniciar : IN  STD_LOGIC;  -- Habilita a FSM
+        strobe  : IN  STD_LOGIC;  -- Pulso de 1s para contadores
+ 
+        -- Entradas de modo e pedestre
+        M1 : IN  STD_LOGIC;  -- Bit 1 de modo (SempreVerde = M1 AND NOT M2)
+        M2 : IN  STD_LOGIC;  -- Bit 2 de modo (AmareloPiscante = M2)
+        P  : IN  STD_LOGIC;  -- Solicitacao de pedestre (botao)
+ 
+        -- Saidas de display 7 segmentos (active-low tipicamente)
+        ADezOut : OUT STD_LOGIC_VECTOR(6 DOWNTO 0);  -- Dezena contador A
+        AUnOut  : OUT STD_LOGIC_VECTOR(6 DOWNTO 0);  -- Unidade contador A
+        BUnOut  : OUT STD_LOGIC_VECTOR(6 DOWNTO 0);  -- Unidade contador B
+        CDezOut : OUT STD_LOGIC_VECTOR(6 DOWNTO 0);  -- Dezena contador C
+        CUnOut  : OUT STD_LOGIC_VECTOR(6 DOWNTO 0);  -- Unidade contador C
+ 
+        -- Estado codificado para display (debug)
+        estD1 : OUT STD_LOGIC_VECTOR(6 DOWNTO 0);
+        estD2 : OUT STD_LOGIC_VECTOR(6 DOWNTO 0);
+ 
+        -- Flags de tempo (saem para indicar fim de contagem)
+        Tab    : OUT STD_LOGIC;  -- T_25s: tempo da fase A (verde avenida)
+        Tbc    : OUT STD_LOGIC;  -- T_5s : tempo das fases amarelo
+        Tca    : OUT STD_LOGIC;  -- T_10s: tempo das fases verde rua / pedestre
+        clk1Hz : OUT STD_LOGIC;  -- Clock 1 Hz (para piscar no modo AP)
+ 
+        -- Saidas dos semaforos de via
+        viaVermelho : OUT STD_LOGIC;  -- Vermelho da avenida
+        viaAmareloG : OUT STD_LOGIC;  -- Amarelo da avenida (going - aceso)
+        viaAmareloR : OUT STD_LOGIC;  -- Amarelo da rua    (returning - aceso)
+        viaVerde    : OUT STD_LOGIC;  -- Verde da avenida
+ 
+        -- Saidas do semaforo de pedestre
+        pedestreVerde    : OUT STD_LOGIC;
+        pedestreVermelho : OUT STD_LOGIC
+    );
+END ENTITY semaforo_fms;
+ 
+-- ============================================================
+-- ARCHITECTURE
+-- ============================================================
+ARCHITECTURE arquitetura OF semaforo_fms IS
+ 
+    -- ----------------------------------------------------------
+    -- Tipo enumerado para os 7 estados da FSM
+    -- ----------------------------------------------------------
+    TYPE estado_t IS (
+        EST_A,   -- Verde Avenida / Vermelho Rua  (25s)
+        EST_B,   -- Amarelo Avenida               ( 5s)
+        EST_C,   -- Verde Rua / Vermelho Avenida  (10s)
+        EST_D,   -- Amarelo Rua                   ( 5s)
+        EST_E,   -- Verde Pedestre                (10s)
+        EST_SV,  -- Sempre Verde (modo especial)
+        EST_AP   -- Amarelo Piscante (modo especial)
+    );
+ 
+    SIGNAL estado_atual   : estado_t := EST_A;
+    SIGNAL prox_estado    : estado_t;
+ 
+    -- ----------------------------------------------------------
+    -- Sinais internos de modo
+    -- ----------------------------------------------------------
+    SIGNAL Modo_SV    : STD_LOGIC;  -- Sempre Verde
+    SIGNAL Modo_AP    : STD_LOGIC;  -- Amarelo Piscante
+    SIGNAL Solic_Ped  : STD_LOGIC;  -- Solicitacao de pedestre registrada
+ 
+    -- ----------------------------------------------------------
+    -- Sinais internos de tempo
+    -- ----------------------------------------------------------
+    SIGNAL T_25s_sig  : STD_LOGIC := '0';
+    SIGNAL T_5s_sig   : STD_LOGIC := '0';
+    SIGNAL T_10s_sig  : STD_LOGIC := '0';
+ 
+    SIGNAL cnt_A      : INTEGER RANGE 0 TO 25 := 0;  -- Contador fase A
+    SIGNAL cnt_B      : INTEGER RANGE 0 TO 5  := 0;  -- Contador fases B/D
+    SIGNAL cnt_C      : INTEGER RANGE 0 TO 10 := 0;  -- Contador fases C/E
+ 
+    -- ----------------------------------------------------------
+    -- Sinal interno do clock 1 Hz
+    -- ----------------------------------------------------------
+    SIGNAL clk1Hz_sig   : STD_LOGIC := '0';
+    SIGNAL div_cnt      : INTEGER RANGE 0 TO 24999999 := 0;
+    -- Para 50 MHz -> 1 Hz: conta ate 25.000.000 e inverte
+ 
+    -- ----------------------------------------------------------
+    -- Sinal de solicitacao de pedestre (latch ate ser atendido)
+    -- ----------------------------------------------------------
+    SIGNAL ped_solicitado : STD_LOGIC := '0';
+ 
+    -- ----------------------------------------------------------
+    -- Funcao auxiliar: converte inteiro 0-9 para 7 segmentos
+    -- Segmentos: gfedcba (bit 6 = g, bit 0 = a), active-LOW
+    -- ----------------------------------------------------------
+    TYPE seg7_rom_t IS ARRAY(0 TO 9) OF STD_LOGIC_VECTOR(6 DOWNTO 0);
+    CONSTANT seg7_rom : seg7_rom_t := (
+        "1000000",  -- 0
+        "1111001",  -- 1
+        "0100100",  -- 2
+        "0110000",  -- 3
+        "0011001",  -- 4
+        "0010010",  -- 5
+        "0000010",  -- 6
+        "1111000",  -- 7
+        "0000000",  -- 8
+        "0010000"   -- 9
+    );
+ 
+    -- Funcao: inteiro -> segmentos do display
+    FUNCTION to_seg7(n : INTEGER) RETURN STD_LOGIC_VECTOR IS
+    BEGIN
+        IF n >= 0 AND n <= 9 THEN
+            RETURN seg7_rom(n);
+        ELSE
+            RETURN "1111111";  -- apagado
+        END IF;
+    END FUNCTION;
+ 
+BEGIN
+ 
+    -- ==========================================================
+    -- Derivacao dos modos a partir de M1 e M2
+    -- Modo Normal      : M1='0' e M2='0'
+    -- Modo SempreVerde : M1='1' e M2='0'
+    -- Modo AmareloPisc : M2='1' (independe de M1)
+    -- ==========================================================
+    Modo_SV   <= M1 AND (NOT M2);
+    Modo_AP   <= M2;
+    Solic_Ped <= P;
+ 
+    -- Conecta saidas de tempo
+    Tab    <= T_25s_sig;
+    Tbc    <= T_5s_sig;
+    Tca    <= T_10s_sig;
+    clk1Hz <= clk1Hz_sig;
+ 
+    -- ==========================================================
+    -- PROCESSO 1: Divisor de frequencia para gerar clk1Hz_sig
+    -- Clock principal assumido: 50 MHz
+    -- ==========================================================
+    proc_div_clk : PROCESS(clock, reset)
+    BEGIN
+        IF reset = '1' THEN
+            div_cnt    <= 0;
+            clk1Hz_sig <= '0';
+        ELSIF rising_edge(clock) THEN
+            IF div_cnt = 24999999 THEN
+                div_cnt    <= 0;
+                clk1Hz_sig <= NOT clk1Hz_sig;
+            ELSE
+                div_cnt <= div_cnt + 1;
+            END IF;
+        END IF;
+    END PROCESS proc_div_clk;
+ 
+    -- ==========================================================
+    -- PROCESSO 2: Latch de solicitacao de pedestre
+    -- Registra o botao P e mantem ate ser atendido no estado E
+    -- ==========================================================
+    proc_ped_latch : PROCESS(clock, reset)
+    BEGIN
+        IF reset = '1' THEN
+            ped_solicitado <= '0';
+        ELSIF rising_edge(clock) THEN
+            IF P = '1' THEN
+                ped_solicitado <= '1';          -- Registra pedido
+            ELSIF estado_atual = EST_E THEN
+                ped_solicitado <= '0';          -- Limpa ao entrar no estado E
+            END IF;
+        END IF;
+    END PROCESS proc_ped_latch;
+ 
+    -- ==========================================================
+    -- PROCESSO 3: Contadores de tempo (contam em strobe = pulso 1s)
+    -- Zera ao mudar de estado; conta ate o limite de cada fase
+    -- ==========================================================
+proc_contadores : PROCESS(clock, reset)
+BEGIN
+    IF reset = '1' THEN
+        cnt_A    <= 0;
+        cnt_B    <= 0;
+        cnt_C    <= 0;
+        T_25s_sig <= '0';
+        T_5s_sig  <= '0';
+        T_10s_sig <= '0';
+
+    ELSIF rising_edge(clock) THEN
+
+        IF estado_atual /= prox_estado THEN
+
+            cnt_A <= 0;
+            cnt_B <= 0;
+            cnt_C <= 0;
+
+            T_25s_sig <= '0';
+            T_5s_sig  <= '0';
+            T_10s_sig <= '0';
+
+        ELSIF strobe = '1' AND iniciar = '1' THEN
+
+            CASE estado_atual IS
+
+                WHEN EST_A =>
+
+                    IF cnt_A < 25 THEN
+                        cnt_A <= cnt_A + 1;
+                    END IF;
+
+                    IF cnt_A >= 24 THEN
+                        T_25s_sig <= '1';
+                    ELSE
+                        T_25s_sig <= '0';
+                    END IF;
+
+                WHEN EST_SV =>
+
+                    IF cnt_A < 25 THEN
+                        cnt_A <= cnt_A + 1;
+                    END IF;
+
+                    IF cnt_A >= 24 THEN
+                        T_25s_sig <= '1';
+                    ELSE
+                        T_25s_sig <= '0';
+                    END IF;
+
+                WHEN EST_B =>
+
+                    IF cnt_B < 5 THEN
+                        cnt_B <= cnt_B + 1;
+                    END IF;
+
+                    IF cnt_B >= 4 THEN
+                        T_5s_sig <= '1';
+                    ELSE
+                        T_5s_sig <= '0';
+                    END IF;
+
+                WHEN EST_D =>
+
+                    IF cnt_B < 5 THEN
+                        cnt_B <= cnt_B + 1;
+                    END IF;
+
+                    IF cnt_B >= 4 THEN
+                        T_5s_sig <= '1';
+                    ELSE
+                        T_5s_sig <= '0';
+                    END IF;
+
+                WHEN EST_C =>
+
+                    IF cnt_C < 10 THEN
+                        cnt_C <= cnt_C + 1;
+                    END IF;
+
+                    IF cnt_C >= 9 THEN
+                        T_10s_sig <= '1';
+                    ELSE
+                        T_10s_sig <= '0';
+                    END IF;
+
+                WHEN EST_E =>
+
+                    IF cnt_C < 10 THEN
+                        cnt_C <= cnt_C + 1;
+                    END IF;
+
+                    IF cnt_C >= 9 THEN
+                        T_10s_sig <= '1';
+                    ELSE
+                        T_10s_sig <= '0';
+                    END IF;
+
+                WHEN OTHERS =>
+                    NULL;
+
+            END CASE;
+
+        END IF;
+    END IF;
+END PROCESS proc_contadores;
+ 
+    -- ==========================================================
+    -- PROCESSO 4: Registro de estado (sincrono)
+    -- ==========================================================
+    proc_estado_reg : PROCESS(clock, reset)
+    BEGIN
+        IF reset = '1' THEN
+            estado_atual <= EST_A;
+        ELSIF rising_edge(clock) THEN
+            IF iniciar = '1' THEN
+                estado_atual <= prox_estado;
+            END IF;
+        END IF;
+    END PROCESS proc_estado_reg;
+ 
+    -- ==========================================================
+    -- PROCESSO 5: Logica de proximo estado (combinacional)
+    -- Segue exatamente o diagrama de estados do PDF
+    -- ==========================================================
+    proc_prox_estado : PROCESS(
+        estado_atual, Modo_SV, Modo_AP,
+        ped_solicitado, T_25s_sig, T_5s_sig, T_10s_sig, P
+    )
+    BEGIN
+        -- Default: permanece no estado atual
+        prox_estado <= estado_atual;
+ 
+        CASE estado_atual IS
+ 
+            -- ------------------------------------------------
+            -- Estado A: Verde Avenida (25s)
+            -- Sai para B quando T_25s=1 e Modo_SV=0
+            -- Vai para S_SV se Modo_SV=1
+            -- Vai para S_AP se Modo_AP=1
+            -- ------------------------------------------------
+            WHEN EST_A =>
+                IF Modo_AP = '1' THEN
+                    prox_estado <= EST_AP;
+                ELSIF Modo_SV = '1' THEN
+                    prox_estado <= EST_SV;
+                ELSIF T_25s_sig = '1' AND Modo_SV = '0' THEN
+                    prox_estado <= EST_B;
+                END IF;
+ 
+            -- ------------------------------------------------
+            -- Estado B: Amarelo Avenida (5s)
+            -- Sai para C quando T_5s=1 e Modo_AP=0
+            -- Condicao do PDF: Modo_SV=0 OR (Modo_SV=1 AND Solic_Ped=1)
+            -- Vai para S_SV se Modo_SV=1 e P=0
+            -- Vai para S_AP se Modo_AP=1
+            -- ------------------------------------------------
+            WHEN EST_B =>
+                IF Modo_AP = '1' THEN
+                    prox_estado <= EST_AP;
+                ELSIF Modo_SV = '1' AND P = '0' THEN
+                    prox_estado <= EST_SV;
+                ELSIF T_5s_sig = '1' AND Modo_AP = '0' THEN
+                    -- Modo_SV=0 OU (Modo_SV=1 E Solic_Ped=1)
+                    IF Modo_SV = '0' OR (Modo_SV = '1' AND ped_solicitado = '1') THEN
+                        prox_estado <= EST_C;
+                    END IF;
+                END IF;
+ 
+            -- ------------------------------------------------
+            -- Estado C: Verde Rua (10s)
+            -- Sai para D quando T_10s=1 e Modo_AP=0
+            -- Vai para S_AP se Modo_AP=1
+            -- ------------------------------------------------
+            WHEN EST_C =>
+                IF Modo_AP = '1' THEN
+                    prox_estado <= EST_AP;
+                ELSIF T_10s_sig = '1' AND Modo_AP = '0' THEN
+                    prox_estado <= EST_D;
+                END IF;
+ 
+            -- ------------------------------------------------
+            -- Estado D: Amarelo Rua (5s)
+            -- Sai para E quando T_5s=1 e Modo_AP=0
+            -- Vai para S_AP se Modo_AP=1
+            -- ------------------------------------------------
+            WHEN EST_D =>
+                IF Modo_AP = '1' THEN
+                    prox_estado <= EST_AP;
+                ELSIF T_5s_sig = '1' AND Modo_AP = '0' THEN
+                    prox_estado <= EST_E;
+                END IF;
+ 
+            -- ------------------------------------------------
+            -- Estado E: Verde Pedestre (10s)
+            -- Sai para A quando T_10s=1
+            -- Vai para S_AP se Modo_AP=1
+            -- ------------------------------------------------
+            WHEN EST_E =>
+                IF Modo_AP = '1' THEN
+                    prox_estado <= EST_AP;
+                ELSIF T_10s_sig = '1' THEN
+                    prox_estado <= EST_A;
+                END IF;
+ 
+            -- ------------------------------------------------
+            -- Estado S_SV: Sempre Verde
+            -- Permanece enquanto Modo_SV=1
+            -- Volta para A se Modo_SV=0
+            -- Vai para S_AP se Modo_AP=1
+            -- ------------------------------------------------
+            WHEN EST_SV =>
+                IF Modo_AP = '1' THEN
+                    prox_estado <= EST_AP;
+                ELSIF Modo_SV = '0' THEN
+                    prox_estado <= EST_A;
+                END IF;
+ 
+            -- ------------------------------------------------
+            -- Estado S_AP: Amarelo Piscante
+            -- Permanece enquanto Modo_AP=1
+            -- Volta para A se Modo_AP=0
+            -- ------------------------------------------------
+            WHEN EST_AP =>
+                IF Modo_AP = '0' THEN
+                    prox_estado <= EST_A;
+                END IF;
+ 
+            WHEN OTHERS =>
+                prox_estado <= EST_A;
+ 
+        END CASE;
+    END PROCESS proc_prox_estado;
+ 
+    -- ==========================================================
+    -- PROCESSO 6: Saidas dos semaforos (Moore - dependem do estado)
+    -- ==========================================================
+    proc_saidas : PROCESS(estado_atual, clk1Hz_sig)
+    BEGIN
+        -- Valores default (tudo apagado / seguro)
+        viaVerde         <= '0';
+        viaAmareloG      <= '0';
+        viaAmareloR      <= '0';
+        viaVermelho      <= '0';
+        pedestreVerde    <= '0';
+        pedestreVermelho <= '1';
+ 
+        CASE estado_atual IS
+ 
+            -- Verde Avenida, Vermelho Rua, Vermelho Pedestre
+            WHEN EST_A =>
+                viaVerde         <= '1';
+                viaVermelho      <= '0';
+                viaAmareloG      <= '0';
+                viaAmareloR      <= '0';
+                pedestreVerde    <= '0';
+                pedestreVermelho <= '1';
+ 
+            -- Amarelo Avenida, Vermelho Rua, Vermelho Pedestre
+            WHEN EST_B =>
+                viaVerde         <= '0';
+                viaAmareloG      <= '1';
+                viaVermelho      <= '0';
+                viaAmareloR      <= '0';
+                pedestreVerde    <= '0';
+                pedestreVermelho <= '1';
+ 
+            -- Vermelho Avenida, Verde Rua, Vermelho Pedestre
+            WHEN EST_C =>
+                viaVerde         <= '0';
+                viaAmareloG      <= '0';
+                viaVermelho      <= '1';
+                viaAmareloR      <= '0';
+                -- Rua verde: usa viaAmareloR=0 e viaVerde=0 pois
+                -- a saida "viaVerde" e da avenida
+                -- Para a rua use um sinal separado se necessario
+                pedestreVerde    <= '0';
+                pedestreVermelho <= '1';
+ 
+            -- Vermelho Avenida, Amarelo Rua, Vermelho Pedestre
+            WHEN EST_D =>
+                viaVerde         <= '0';
+                viaAmareloG      <= '0';
+                viaVermelho      <= '1';
+                viaAmareloR      <= '1';
+                pedestreVerde    <= '0';
+                pedestreVermelho <= '1';
+ 
+            -- Vermelho Avenida, Vermelho Rua, Verde Pedestre
+            WHEN EST_E =>
+                viaVerde         <= '0';
+                viaAmareloG      <= '0';
+                viaVermelho      <= '1';
+                viaAmareloR      <= '0';
+                pedestreVerde    <= '1';
+                pedestreVermelho <= '0';
+ 
+            -- Sempre Verde: Verde Avenida, Vermelho Rua
+            WHEN EST_SV =>
+                viaVerde         <= '1';
+                viaAmareloG      <= '0';
+                viaVermelho      <= '0';
+                viaAmareloR      <= '0';
+                pedestreVerde    <= '0';
+                pedestreVermelho <= '1';
+ 
+            -- Amarelo Piscante: ambos piscam em 1 Hz, pedestre apagado
+            WHEN EST_AP =>
+                viaVerde         <= '0';
+                viaAmareloG      <= clk1Hz_sig;  -- Avenida pisca
+                viaVermelho      <= '0';
+                viaAmareloR      <= clk1Hz_sig;  -- Rua pisca
+                pedestreVerde    <= '0';
+                pedestreVermelho <= '0';          -- Apagado no PDF
+ 
+            WHEN OTHERS =>
+                NULL;
+ 
+        END CASE;
+    END PROCESS proc_saidas;
+ 
+    -- ==========================================================
+    -- PROCESSO 7: Displays 7 segmentos dos contadores
+    -- ==========================================================
+    proc_displays : PROCESS(cnt_A, cnt_B, cnt_C, estado_atual)
+        VARIABLE dezena_a, unidade_a : INTEGER RANGE 0 TO 9;
+        VARIABLE dezena_c, unidade_c : INTEGER RANGE 0 TO 9;
+        VARIABLE unidade_b           : INTEGER RANGE 0 TO 9;
+    BEGIN
+        dezena_a  := cnt_A / 10;
+        unidade_a := cnt_A MOD 10;
+        dezena_c  := cnt_C / 10;
+        unidade_c := cnt_C MOD 10;
+        unidade_b := cnt_B MOD 10;
+ 
+        ADezOut <= to_seg7(dezena_a);
+        AUnOut  <= to_seg7(unidade_a);
+        BUnOut  <= to_seg7(unidade_b);
+        CDezOut <= to_seg7(dezena_c);
+        CUnOut  <= to_seg7(unidade_c);
+    END PROCESS proc_displays;
+ 
+    -- ==========================================================
+    -- PROCESSO 8: Display do estado atual (estD1 = dezena, estD2 = unidade)
+    -- Codificacao: A=0, B=1, C=2, D=3, E=4, SV=5, AP=6
+    -- ==========================================================
+    proc_estado_display : PROCESS(estado_atual)
+        VARIABLE cod : INTEGER RANGE 0 TO 9;
+    BEGIN
+        CASE estado_atual IS
+            WHEN EST_A  => cod := 0;
+            WHEN EST_B  => cod := 1;
+            WHEN EST_C  => cod := 2;
+            WHEN EST_D  => cod := 3;
+            WHEN EST_E  => cod := 4;
+            WHEN EST_SV => cod := 5;
+            WHEN EST_AP => cod := 6;
+            WHEN OTHERS => cod := 9;
+        END CASE;
+        estD1 <= to_seg7(0);        -- Dezena sempre 0
+        estD2 <= to_seg7(cod);      -- Unidade = codigo do estado
+    END PROCESS proc_estado_display;
+ 
+END ARCHITECTURE arquitetura;
+
